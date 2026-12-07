@@ -1,0 +1,545 @@
+#!/usr/bin/env bash
+#
+# venvman CLI: every command that does not need to change your current shell.
+# `activate` and `site-packages` live in ../venvman.sh, but their help text is
+# here so all help text is in one place.
+
+VENVMAN_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+. "${VENVMAN_BIN_DIR}/../variables.sh"
+# shellcheck disable=SC1091
+. "${VENVMAN_BIN_DIR}/../lib/cpython.sh"
+
+
+#--------------------------------------------------
+# Helpers
+#--------------------------------------------------
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+
+usage_error() {
+    echo "ERROR: $2" >&2
+    echo "See 'venvman $1 --help' for usage." >&2
+    exit 1
+}
+
+
+# need_value <command> <option> <value>: exit unless <option> got a value.
+need_value() {
+    case "$3" in
+        "" | -*) usage_error "$1" "Enter a value for $2." ;;
+    esac
+}
+
+
+# confirm <question>: ask a yes/no question, defaulting to no.
+confirm() {
+    local reply
+    printf "%s [y/N]: " "$1" >&2
+    read -r reply || return 1
+    case "$reply" in
+        y | Y | yes | YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+
+validate_name() {
+    case "$2" in
+        "" | . | .. | */*) usage_error "$1" "'$2' is not a valid environment name." ;;
+    esac
+}
+
+
+validate_version() {
+    [[ "$2" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] ||
+        usage_error "$1" "'$2' is not a valid python version (expected e.g. 3.12 or 3.12.4)."
+}
+
+
+# find_python <version>: print the path of a python<version> binary, from
+# PATH first and then from venvman's own builds.
+find_python() {
+    local version="$1" major minor built
+    if command -v "python${version}" 2> /dev/null; then
+        return 0
+    fi
+    IFS=. read -r major minor _ <<< "$version"
+    [ -n "$minor" ] || return 1
+    built="${VENVMAN_PYTHON_BUILDS_DIR}/${version}/bin/python${major}.${minor}"
+    [ -x "$built" ] || return 1
+    echo "$built"
+}
+
+
+# ensure_python <version>: like find_python, but offers to build the version
+# from source if it is not found.
+ensure_python() {
+    local version="$1"
+    find_python "$version" && return 0
+
+    {
+        echo "No python${version} binary was found:"
+        echo "  1) 'command -v python${version}' found nothing."
+        echo "  2) Nothing was found in ${VENVMAN_PYTHON_BUILDS_DIR}/${version}."
+        echo
+    } >&2
+
+    # stdout is captured by the caller, so the build's output goes to stderr.
+    build_python "$version" >&2 || die "Cannot continue without a python${version} binary."
+    find_python "$version" || die "The build finished but python${version} could not be found."
+}
+
+
+# local_python_versions: every MAJOR.MINOR found on PATH plus every version
+# venvman has built, one per line.
+local_python_versions() {
+    local dir bin version
+    {
+        local IFS=:
+        for dir in $PATH; do
+            for bin in "$dir"/python[0-9]*; do
+                [ -x "$bin" ] || continue
+                version="${bin##*/python}"
+                [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] && echo "$version"
+            done
+        done
+        for dir in "${VENVMAN_PYTHON_BUILDS_DIR}"/*/; do
+            [ -d "$dir" ] && basename "$dir"
+        done
+    } | sort -uV
+}
+
+
+# site_packages_of <python binary>
+site_packages_of() {
+    "$1" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'
+}
+
+
+# The python of the active virtual environment, or python3 if none is active.
+active_python() {
+    if [ -n "${VIRTUAL_ENV-}" ]; then
+        echo "${VIRTUAL_ENV}/bin/python"
+    else
+        command -v python3 || command -v python
+    fi
+}
+
+
+# Print the names of the directories inside $1, one per line.
+list_dirs() {
+    local dir
+    for dir in "$1"/*/; do
+        [ -d "$dir" ] && basename "$dir"
+    done
+}
+
+
+#--------------------------------------------------
+# Help
+#--------------------------------------------------
+help_main() {
+    cat << EOF
+Usage:
+  venvman <command> [options]
+
+Commands:
+  m, make              Create a new virtual environment.
+  c, clone             Copy an existing virtual environment.
+  a, activate          Activate a virtual environment.
+  list                 List virtual environments and local python versions.
+  d, delete            Delete a virtual environment.
+  sp, site-packages    cd into the active environment's site-packages.
+  update               Update venvman ('git pull origin master').
+  help, -h, --help     Display this help message.
+
+See 'venvman <command> --help' for usage of each command.
+EOF
+}
+
+
+help_command() {
+    case "$1" in
+        m | make)
+            cat << EOF
+Usage:
+  venvman make --name <venv_name> --version <python_version> [--path <dir>]
+
+Options:
+  -n, --name <venv_name>            Name of the virtual environment.
+  -v, --version <python_version>    Python version to use. Built from source if not found.
+  -p, --path <dir>                  Create the environment at <dir>/<venv_name> instead of
+                                    ${VENVMAN_ENVS_DIR}/<python_version>/<venv_name>.
+  -h, --help                        Display this help message.
+
+Examples:
+  venvman make -n project_env -v 3.12           Create 'project_env' with Python 3.12.
+  venvman make -n myenv -v 3.9 -p /custom/path  Create '/custom/path/myenv' with Python 3.9.
+EOF
+            ;;
+        c | clone)
+            cat << EOF
+Usage:
+  venvman clone --version <python_version> --parent <venv_name> --clone-to <new_venv_name>
+
+Options:
+  -v, --version <python_version>      Python version of the parent environment.
+  -p, --parent <venv_name>            Name of the environment to copy.
+  -to, --clone-to <new_venv_name>     Name of the new environment.
+  -h, --help                          Display this help message.
+
+Examples:
+  venvman clone -v 3.12 -p myenv -to myenv_test    Copy myenv to myenv_test.
+EOF
+            ;;
+        a | activate)
+            cat << EOF
+Usage:
+  venvman activate --name <venv_name> --version <python_version>
+  venvman activate --path <venv_path>
+
+Options:
+  -n, --name <venv_name>            Name of the environment to activate.
+  -v, --version <python_version>    Python version of the environment.
+  -p, --path <venv_path>            Activate the environment at <venv_path> instead.
+  -h, --help                        Display this help message.
+
+Examples:
+  venvman activate -n myenv -v 3.12    Activate 'myenv' created with Python 3.12.
+  venvman activate -p .venv            Activate the environment at ./.venv.
+EOF
+            ;;
+        list)
+            cat << EOF
+Usage:
+  venvman list [--version <python_version>]
+
+Options:
+  -v, --version <python_version>    Only list environments for this Python version.
+  -h, --help                        Display this help message.
+EOF
+            ;;
+        d | delete)
+            cat << EOF
+Usage:
+  venvman delete --name <venv_name> --version <python_version>
+
+Options:
+  -n, --name <venv_name>            Name of the environment to delete.
+  -v, --version <python_version>    Python version of the environment.
+  -h, --help                        Display this help message.
+EOF
+            ;;
+        sp | site-packages)
+            cat << EOF
+Usage:
+  venvman site-packages [--package <package_name>]
+
+Options:
+  -pkg, --package <package_name>    cd into this package's directory instead.
+  -h, --help                        Display this help message.
+
+Examples:
+  venvman site-packages               cd into the active environment's site-packages.
+  venvman site-packages -pkg numpy    cd into site-packages/numpy.
+EOF
+            ;;
+        update)
+            cat << EOF
+Usage:
+  venvman update
+
+Runs 'git pull origin master' in ${VENVMAN_SRC_DIR}.
+EOF
+            ;;
+        "")
+            help_main
+            ;;
+        *)
+            echo "ERROR: Unknown command '$1'." >&2
+            help_main >&2
+            return 1
+            ;;
+    esac
+}
+
+
+#--------------------------------------------------
+# Commands
+#--------------------------------------------------
+cmd_make() {
+    local name="" version="" parent_dir="" venv_path python
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -n | --name) need_value make "$1" "${2-}"; name="$2"; shift 2 ;;
+            -v | --version) need_value make "$1" "${2-}"; version="$2"; shift 2 ;;
+            -p | --path) need_value make "$1" "${2-}"; parent_dir="$2"; shift 2 ;;
+            -h | --help) help_command make; return 0 ;;
+            *) usage_error make "Invalid option '$1'." ;;
+        esac
+    done
+
+    [ -n "$name" ] && [ -n "$version" ] || usage_error make "Enter both --name and --version."
+    validate_name make "$name"
+    validate_version make "$version"
+
+    if [ -n "$parent_dir" ]; then
+        venv_path="${parent_dir}/${name}"
+    else
+        venv_path="${VENVMAN_ENVS_DIR}/${version}/${name}"
+    fi
+    [ -e "$venv_path" ] && die "${venv_path} already exists."
+
+    python=$(ensure_python "$version") || exit 1
+    "$python" --version > /dev/null 2>&1 || die "${python} does not run."
+
+    "$python" -m venv "$venv_path" || die "'${python} -m venv ${venv_path}' failed."
+    [ -f "${venv_path}/bin/activate" ] || die "${venv_path} was created but has no bin/activate."
+
+    echo "SUCCESS: The environment has been created at ${venv_path}."
+}
+
+
+cmd_clone() {
+    local parent="" version="" clone_to="" parent_path clone_path
+    local parent_sp clone_sp script dest
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -p | --parent) need_value clone "$1" "${2-}"; parent="$2"; shift 2 ;;
+            -v | --version) need_value clone "$1" "${2-}"; version="$2"; shift 2 ;;
+            -to | --clone-to) need_value clone "$1" "${2-}"; clone_to="$2"; shift 2 ;;
+            -h | --help) help_command clone; return 0 ;;
+            *) usage_error clone "Invalid option '$1'." ;;
+        esac
+    done
+
+    [ -n "$parent" ] && [ -n "$version" ] && [ -n "$clone_to" ] ||
+        usage_error clone "Enter --parent, --version and --clone-to."
+    validate_name clone "$parent"
+    validate_name clone "$clone_to"
+    validate_version clone "$version"
+    [ "$parent" != "$clone_to" ] || usage_error clone "--parent and --clone-to must differ."
+
+    parent_path="${VENVMAN_ENVS_DIR}/${version}/${parent}"
+    clone_path="${VENVMAN_ENVS_DIR}/${version}/${clone_to}"
+    [ -x "${parent_path}/bin/python" ] || die "No virtual environment found at ${parent_path}."
+    [ -e "$clone_path" ] && die "${clone_path} already exists."
+
+    # From here on, remove the half-made clone if anything fails.
+    trap 'rm -rf -- "$clone_path"; echo "ERROR: Clone failed; removed ${clone_path}." >&2' EXIT
+
+    cmd_make --name "$clone_to" --version "$version" || exit 1
+
+    parent_sp=$(site_packages_of "${parent_path}/bin/python") || exit 1
+    clone_sp=$(site_packages_of "${clone_path}/bin/python") || exit 1
+    cp -R "${parent_sp}/." "${clone_sp}/" || exit 1
+
+    # Copy the console scripts (pytest, black, ...) that packages installed
+    # into the parent's bin/, pointing their shebangs at the clone's python.
+    for script in "${parent_path}/bin/"*; do
+        dest="${clone_path}/bin/${script##*/}"
+        [ -f "$script" ] && [ ! -e "$dest" ] || continue
+        if head -c 2 "$script" | grep -q '^#!'; then
+            sed "1,3s|${parent_path}/bin/|${clone_path}/bin/|g" "$script" > "$dest" || exit 1
+            chmod +x "$dest" || exit 1
+        else
+            cp -p "$script" "$dest" || exit 1
+        fi
+    done
+
+    trap - EXIT
+    echo "SUCCESS: Cloned ${parent_path} to ${clone_path}."
+}
+
+
+cmd_list() {
+    local version="" version_dir python
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -v | --version) need_value list "$1" "${2-}"; version="$2"; shift 2 ;;
+            -h | --help) help_command list; return 0 ;;
+            *) usage_error list "Invalid option '$1'." ;;
+        esac
+    done
+
+    if [ -n "$version" ] && [ ! -d "${VENVMAN_ENVS_DIR}/${version}" ]; then
+        die "No environments found for Python ${version}."
+    fi
+
+    echo "--------------------------------------------------"
+    echo "Virtual Environments"
+    echo "--------------------------------------------------"
+    if [ -n "$version" ]; then
+        echo "Python ${version}:"
+        list_dirs "${VENVMAN_ENVS_DIR}/${version}" | sed 's/^/  /'
+    else
+        for version_dir in $(list_dirs "$VENVMAN_ENVS_DIR" | sort -V); do
+            echo "Python ${version_dir}:"
+            list_dirs "${VENVMAN_ENVS_DIR}/${version_dir}" | sed 's/^/  /'
+        done
+    fi
+
+    echo
+    echo "--------------------------------------------------"
+    echo "Local Python Versions"
+    echo "--------------------------------------------------"
+    for version in $(local_python_versions); do
+        python=$(find_python "$version") && printf "%-8s %s\n" "$version" "$python"
+    done
+}
+
+
+cmd_delete() {
+    local name="" version="" venv_path
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -n | --name) need_value delete "$1" "${2-}"; name="$2"; shift 2 ;;
+            -v | --version) need_value delete "$1" "${2-}"; version="$2"; shift 2 ;;
+            -h | --help) help_command delete; return 0 ;;
+            *) usage_error delete "Invalid option '$1'." ;;
+        esac
+    done
+
+    [ -n "$name" ] && [ -n "$version" ] || usage_error delete "Enter both --name and --version."
+    validate_name delete "$name"
+    validate_version delete "$version"
+
+    venv_path="${VENVMAN_ENVS_DIR}/${version}/${name}"
+    [ -d "$venv_path" ] || die "No virtual environment found at ${venv_path}."
+
+    if ! confirm "Delete the environment at ${venv_path}?"; then
+        echo "Deletion cancelled."
+        return 0
+    fi
+
+    rm -rf -- "$venv_path"
+    [ ! -e "$venv_path" ] || die "${venv_path} could not be deleted."
+    # Drop the version directory once its last environment is gone.
+    rmdir "${VENVMAN_ENVS_DIR}/${version}" 2> /dev/null
+    echo "SUCCESS: ${venv_path} has been deleted."
+}
+
+
+cmd_update() {
+    case "${1-}" in
+        "") ;;
+        -h | --help) help_command update; return 0 ;;
+        *) usage_error update "Invalid option '$1'." ;;
+    esac
+
+    git -C "$VENVMAN_SRC_DIR" pull origin master || exit 1
+    echo "Open a new shell to load the updated venvman."
+}
+
+
+# __complete <words...>: tab-completion candidates, one per line, given the
+# words typed so far (without 'venvman' and without the word being completed).
+# Prints the single word __dirs__ when a directory should be completed.
+cmd_complete() {
+    local -a commands=(make clone activate list delete site-packages update help)
+    local sub="${1-}" prev="${*: -1}" version="" opts="" opt word i
+    local -a words=("$@")
+
+    if [ "$#" -eq 0 ]; then
+        printf "%s\n" "${commands[@]}"
+        return 0
+    fi
+
+    for ((i = 1; i < ${#words[@]} - 1; i++)); do
+        case "${words[i]}" in
+            -v | --version) version="${words[i + 1]}" ;;
+        esac
+    done
+
+    # Each option as short:long, so either spelling counts as used.
+    case "$sub" in
+        m | make) opts="-v:--version -n:--name -p:--path" ;;
+        c | clone) opts="-v:--version -p:--parent -to:--clone-to" ;;
+        a | activate) opts="-v:--version -n:--name -p:--path" ;;
+        list) opts="-v:--version" ;;
+        d | delete) opts="-v:--version -n:--name" ;;
+        sp | site-packages) opts="-pkg:--package" ;;
+        help) [ "$#" -eq 1 ] && printf "%s\n" "${commands[@]}"; return 0 ;;
+        *) return 0 ;;
+    esac
+
+    case "$sub:$prev" in
+        m:-v | m:--version | make:-v | make:--version)
+            local_python_versions
+            return 0
+            ;;
+        *:-v | *:--version)
+            list_dirs "$VENVMAN_ENVS_DIR"
+            return 0
+            ;;
+        c:-p | c:--parent | clone:-p | clone:--parent | \
+        a:-n | a:--name | activate:-n | activate:--name | \
+        d:-n | d:--name | delete:-n | delete:--name)
+            [ -n "$version" ] && list_dirs "${VENVMAN_ENVS_DIR}/${version}"
+            return 0
+            ;;
+        *:-p | *:--path)
+            echo "__dirs__"
+            return 0
+            ;;
+        *:-pkg | *:--package)
+            local python
+            python=$(active_python) &&
+                list_dirs "$(site_packages_of "$python")" | grep -v -e '\.dist-info$' -e '^__pycache__$'
+            return 0
+            ;;
+        *:-n | *:--name | *:-to | *:--clone-to)
+            return 0  # a new name: nothing to suggest
+            ;;
+    esac
+
+    # Otherwise suggest the options that have not been used yet.
+    for opt in $opts; do
+        for word in "$@"; do
+            [ "$word" = "${opt%%:*}" ] || [ "$word" = "${opt#*:}" ] && continue 2
+        done
+        echo "${opt#*:}"
+    done
+}
+
+
+main() {
+    local command="${1-}"
+    [ "$#" -gt 0 ] && shift
+
+    case "$command" in
+        m | make) cmd_make "$@" ;;
+        c | clone) cmd_clone "$@" ;;
+        list) cmd_list "$@" ;;
+        d | delete) cmd_delete "$@" ;;
+        update) cmd_update "$@" ;;
+        help | -h | --help) help_command "${1-}" ;;
+        __complete) cmd_complete "$@" ;;
+        __site-packages)
+            local python
+            python=$(active_python) || die "No python found."
+            site_packages_of "$python"
+            ;;
+        "")
+            help_main >&2
+            exit 1
+            ;;
+        *)
+            echo "ERROR: Unknown command '${command}'." >&2
+            echo >&2
+            help_main >&2
+            exit 1
+            ;;
+    esac
+}
+
+
+main "$@"

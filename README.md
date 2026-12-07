@@ -72,7 +72,7 @@ are ok with this, then to install run the following:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/nickeisenberg/venvman/master/install.sh -o install.sh 
-sh install.sh
+bash install.sh
 ```
 
 Moreover, upon installation the following enviornment variables will be set
@@ -87,11 +87,15 @@ If you would like install to a location other than `"${HOME}/.venvman"`, then ru
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/nickeisenberg/venvman/master/install.sh -o install.sh 
-VENVMAN_ROOT_DIR="<location to install venvman>"
-sh install.sh --prefix $VENVMAN_ROOT_DIR
+bash install.sh --prefix "<location to install venvman>"
 ```
 
 Then restart your shell and `venvman` will be available.
+
+The installer clones `venvman` into `VENVMAN_ROOT_DIR/venvman` and adds one
+line to your shell's rc file that sets `VENVMAN_ROOT_DIR` and sources
+`main.sh`. The [**CPython**](https://github.com/python/cpython) repo is only
+cloned the first time you need to build a version of python from source.
 
 
 #### Manual Installation
@@ -106,7 +110,7 @@ git clone https://github.com/nickeisenberg/venvman.git "${VENVMAN_ROOT_DIR}/venv
 
 Then add the following to your shell's `rc` file:
 ```bash
-source "${VENVMAN_ROOT_DIR}/.venvman/venvman/src/main.sh"
+export VENVMAN_ROOT_DIR="$HOME/.venvman" && . "${VENVMAN_ROOT_DIR}/venvman/src/main.sh"
 ```
 
 ## Usage
@@ -118,6 +122,7 @@ venvman activate
 venvman delete 
 venvman list
 venvman site-packages
+venvman update
 venvman --help
 ```
 Each command of `venvman` has a `--help` option as well that gives the basic
@@ -125,17 +130,18 @@ usage along with an example or two. For example,
 ```bash
 >>> venvman make --help
 Usage:
-  venvman make [options]
+  venvman make --name <venv_name> --version <python_version> [--path <dir>]
 
 Options:
-  -n, --name <venv_name>                       : Specify the name of the virtual environment to create.
-  -v, --version <python_version>               : Specify the Python version to use for the virtual environment.
-  -p, --path <venv_path>                       : Manually specify the directory where the virtual environment should be created.
-  -h, --help                                   : Display this help message.
+  -n, --name <venv_name>            Name of the virtual environment.
+  -v, --version <python_version>    Python version to use. Built from source if not found.
+  -p, --path <dir>                  Create the environment at <dir>/<venv_name> instead of
+                                    $VENVMAN_ENVS_DIR/<python_version>/<venv_name>.
+  -h, --help                        Display this help message.
 
 Examples:
-  venvman make -n project_env -v 3.10             : Create a virtual environment named 'project_env' using Python 3.10.
-  venvman make -n myenv -v 3.9 -p /custom/path    : Create 'myenv' using Python 3.9 at '/custom/path'.
+  venvman make -n project_env -v 3.12           Create 'project_env' with Python 3.12.
+  venvman make -n myenv -v 3.9 -p /custom/path  Create '/custom/path/myenv' with Python 3.9.
 ```
 
 ### Make a Virtual Environment
@@ -168,7 +174,7 @@ will create an enviornment named `myenv` with `python3.10 -m venv
 
 #### A note about `--version`
 `venvman` will first look to your system in order to find the binary for the
-specified version by using `$(which python<version>)`. If a binary cannot be
+specified version by using `command -v python<version>`. If a binary cannot be
 found using this method, it will then search for it in
 `VENVMAN_PYTHON_BUILDS_DIR`. Lastly, if it cannot be found there, then it will
 build the specifed version using the
@@ -178,10 +184,9 @@ corresponding build in `VENVMAN_PYTHON_BUILDS_DIR`.
 There are two conventions here to keep in mind:
   1) If the version is of form `MAJOR.MINOR` (ie. `3.11`) and the corresponding
   binary is nowhere to be found, and thus must be built using the
-  [**CPython**](https://github.com/python/cpython) repo, then it will use the
-  latest patch for this `MAJOR.MINOR` that can found on the
-  [**CPython**](https://github.com/python/cpython) repo which corresponds to
-  the `MAJOR.MINOR` branch.
+  [**CPython**](https://github.com/python/cpython) repo, then it will build
+  the latest `vMAJOR.MINOR.PATCH` release tag. If there is no release yet, it
+  builds the tip of the `MAJOR.MINOR` branch.
 
   2) If the version is of form `MAJOR.MINOR.PATCH` (ie. `3.11.3`) and the
   corresponding binary is nowhere to be found, and thus must be built using the
@@ -197,7 +202,8 @@ venvman clone --version <version> --parent <parent_venv_name> --clone-to <clone_
 ```
 This will create an enviornment named `<clone_venv_name>` that will be localed
 at `VENVMAN_ENVS_DIR/<version>/<clone_venv_name>` that will have the same packages
-as `<parent_venv_name>`. Note that this requires that
+as `<parent_venv_name>`, including any command line tools (`pytest`, `black`,
+...) its packages installed into `bin/`. Note that this requires that
 `VENVMAN_ENVS_DIR/<version>/<parent_venv_name>` exists and that 
 `<parent_venv_name> != <clone_venv_name>`.
 
@@ -210,7 +216,7 @@ There are a couple options with activating an enviornment.
 ```bash
 venvman activate --version <version> --name <venv_name>
 ```
-On the backend, it runs `source VENVMAN_ENVS_DIR/<version>/<venv_name>/<path_to_activate>`.
+On the backend, it runs `source VENVMAN_ENVS_DIR/<version>/<venv_name>/bin/activate`.
 
 2. Now suppose we want to quickly activate an enviornment that is saved in a location
 other than `VENVMAN_ENVS_DIR`. For example, maybe we have an enviornment saved
@@ -224,7 +230,7 @@ and if we are already `cd` into the project's root, then
 venvman activate --path .venv
 ```
 will activate `.venv`. Doing this is not much easier than straight up running
-`source .venv/<path_to_activate>` but the option is there if you want it.
+`source .venv/bin/activate` but the option is there if you want it.
 
 ### List Available Virtual Environments
 To list all the enviornments saved in `VENVMAN_ENVS_DIR`, use `venvman list`.
@@ -240,7 +246,8 @@ venvman delete --version <version> --name <venv_name>
 
 ### Update `venvman`
 To update `venvman`, just run `venvman update`. This will run 
-`git pull origin master` inside `VENVMAN_SRC_DIR`.
+`git pull origin master` inside `VENVMAN_SRC_DIR`. Open a new shell afterwards
+to load the update.
 
 ### Navigate to site-packages
 Some may find this feature useful. Suppose a virtual enviornment is activated.

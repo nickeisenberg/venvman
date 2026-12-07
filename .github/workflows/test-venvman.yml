@@ -3,7 +3,7 @@ name: venvman CI Test
 on:
   push:
     branches:
-      - master 
+      - master
   pull_request:
     branches:
       - master
@@ -15,34 +15,19 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4  # ✅ Clones repo automatically
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # install.sh test clones this checkout
 
-      - name: Update System Packages
-        run: |
-          sudo apt update
-          sudo apt upgrade -y
+      - name: Install Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
 
-      - name: Add deadsnakes PPA
+      - name: Shellcheck
         run: |
-          sudo apt install -y software-properties-common
-          sudo add-apt-repository -y ppa:deadsnakes/ppa
-          sudo apt update
+          shellcheck -s bash src/bin/venvman src/lib/cpython.sh src/venvman.sh \
+            src/main.sh src/variables.sh src/completion/*.sh install.sh tests/test_venvman.sh
 
-      - name: Install Python 3.11 and venv
-        run: |
-          sudo apt install -y python3.10 python3.10-venv
-
-      - name: Verify Python Installation
-        run: |
-          python3.10 --version
-
-      - name: Download and Install venvman
-        run: |
-          curl -sSL https://raw.githubusercontent.com/nickeisenberg/venvman/master/install.sh -o install.sh
-          bash install.sh
-
-      - name: Run venvman Tests for bash
-        run: |
-          export VENVMAN_ROOT_DIR=$HOME/.venvman
-          source $VENVMAN_ROOT_DIR/venvman/src/main.sh
-          bash tests/test_venvman.sh
+      - name: Run venvman Tests
+        run: bash tests/test_venvman.sh

@@ -1,109 +1,91 @@
 #!/usr/bin/env bash
+#
+# Install venvman:
+#   bash install.sh [--prefix <dir>] [--repo <url or path>]
+#
+#   --prefix  Where venvman lives (VENVMAN_ROOT_DIR). Default: ~/.venvman
+#   --repo    What to clone venvman from. Default: the GitHub repo.
+
+VENVMAN_URL="https://github.com/nickeisenberg/venvman.git"
+
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
 
 
 detect_profile() {
-    local DETECTED_PROFILE
-    DETECTED_PROFILE=''
-
-    if [[ "$SHELL" == *"bash"* ]]; then
-        if [ -f "$HOME/.bash_profile" ]; then
-              DETECTED_PROFILE="$HOME/.bash_profile"
-        elif [ -f "$HOME/.bashrc" ]; then
-              DETECTED_PROFILE="$HOME/.bashrc"
-        fi
-
-    elif [[ "$SHELL" == *"zsh"* ]]; then
-        DETECTED_PROFILE="$HOME/.zshrc"
-    fi
-
-    if [[ -n "$DETECTED_PROFILE" ]]; then
-        echo "$DETECTED_PROFILE"
-
-    else
-        echo "ERROR: A profile (eg, bashrc, zshrc) was not found. Stopping install." >&2
-        echo "Continue with the manual installation steps found in the README" >&2
-        return 1
-    fi
-}
-
-make_dir_if_not_exitst() {
-    if [[ -z $1 ]] || [[ -d $1 ]]; then
-        echo "$1 already exists. This may be a mistake." >&2 
-        echo "Stopping install to not overwrite anything." >&2
-        return 1
-    fi
-
-    mkdir -p $1 || return 1
-
-    if [[ -d $1 ]]; then
-        echo "$1 was successfully created" 
-        return 0
-
-    else
-        echo "$1 was not created. Stopping install." >&2
-        return 1
-    fi
-}
-
-install() {
-    case "$1" in
-        --prefix)
-            VENVMAN_ROOT_DIR=$2
-            shift 2
+    case "${SHELL-}" in
+        *zsh)
+            echo "${ZDOTDIR:-$HOME}/.zshrc"
+            ;;
+        *bash)
+            if [ -f "${HOME}/.bash_profile" ]; then
+                echo "${HOME}/.bash_profile"
+            else
+                echo "${HOME}/.bashrc"
+            fi
             ;;
         *)
-            command ...
+            return 1
             ;;
     esac
-
-    if [[ ! -n $VENVMAN_ROOT_DIR ]]; then
-        local VENVMAN_ROOT_DIR="${HOME}/.venvman"
-    fi
-
-    local VENVMAN_ENVS_DIR=${VENVMAN_ROOT_DIR}/envs
-    local VENVMAN_PYTHON_BUILDS_DIR=${VENVMAN_ROOT_DIR}/builds/
-    local VENVMAN_CPYTHON_REPO_DIR=${VENVMAN_ROOT_DIR}/cpython
-    local VENVMAN_CPYTHON_REMOTE_URL="https://github.com/python/cpython.git"
-    local VENVMAN_URL="https://github.com/nickeisenberg/venvman.git"
-
-    make_dir_if_not_exitst $VENVMAN_ROOT_DIR || return 1
-    make_dir_if_not_exitst $VENVMAN_ENVS_DIR || return 1
-
-    echo
-    echo "--------------------"
-    echo "Cloning ${VENVMAN_URL} to ${VENVMAN_ROOT_DIR}/venvman"
-    echo "--------------------"
-    echo
-
-    if ! git clone "${VENVMAN_URL}" "${VENVMAN_ROOT_DIR}/venvman"; then
-        return 1
-    fi
-   
-    echo
-    echo "--------------------"
-    echo "Cloning ${CPYTHON_URL} to ${VENVMAN_CPYTHON_REPO_DIR}"
-    echo "--------------------"
-    echo
-
-    mkdir -p ${VENVMAN_CPYTHON_REPO_DIR} || return 1
-    git clone ${VENVMAN_CPYTHON_REMOTE_URL} ${VENVMAN_CPYTHON_REPO_DIR} || return 1
-
-    mkdir -p ${VENVMAN_PYTHON_BUILDS_DIR} || return 1
-
-    SHELL_PROFILE=$(detect_profile) || return 1
-    
-    LINES_TO_APPEND=(
-        "source ${VENVMAN_ROOT_DIR}/venvman/src/main.sh"
-    )
-
-    echo "The following will be appended to ${SHELL_PROFILE}"
-    echo
-    printf "%s\n" "${LINES_TO_APPEND[@]}"
-
-    printf "%s\n" "${LINES_TO_APPEND[@]}" | tee -a $SHELL_PROFILE > /dev/null
-
-    echo "Installation complete." 
-    echo "Open a new shell to use venvman"
 }
 
-install $@
+
+main() {
+    local root="${HOME}/.venvman" repo="$VENVMAN_URL" profile line
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --prefix)
+                [ -n "${2-}" ] || die "--prefix needs a directory."
+                root="$2"
+                shift 2
+                ;;
+            --repo)
+                [ -n "${2-}" ] || die "--repo needs a URL or path."
+                repo="$2"
+                shift 2
+                ;;
+            -h | --help)
+                sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
+                exit 0
+                ;;
+            *)
+                die "Invalid option '$1'. See 'bash install.sh --help'."
+                ;;
+        esac
+    done
+
+    root="$(mkdir -p "$root" && cd "$root" && pwd)" || die "Could not create ${root}."
+    [ -e "${root}/venvman" ] && die "${root}/venvman already exists. Use 'venvman update' instead."
+
+    echo "Cloning ${repo} to ${root}/venvman"
+    git clone "$repo" "${root}/venvman" || die "git clone failed."
+    mkdir -p "${root}/envs" "${root}/builds" || die "Could not create ${root}/envs and ${root}/builds."
+
+    line="export VENVMAN_ROOT_DIR=\"${root}\" && . \"\${VENVMAN_ROOT_DIR}/venvman/src/main.sh\""
+
+    if ! profile=$(detect_profile); then
+        echo
+        echo "Could not detect your shell's rc file. Add this line to it:"
+        echo "  ${line}"
+        exit 0
+    fi
+
+    if grep -qF "$line" "$profile" 2> /dev/null; then
+        echo "${profile} already sources venvman."
+    else
+        printf "\n# venvman\n%s\n" "$line" >> "$profile" || die "Could not write to ${profile}."
+        echo "Added to ${profile}:"
+        echo "  ${line}"
+    fi
+
+    echo
+    echo "Installation complete. Open a new shell to use venvman."
+}
+
+
+main "$@"

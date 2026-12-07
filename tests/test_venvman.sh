@@ -1,571 +1,227 @@
+#!/usr/bin/env bash
+#
+# Tests for venvman. Runs against the code in this checkout, inside a
+# throwaway VENVMAN_ROOT_DIR and HOME, so nothing real is touched.
+#
+#   bash tests/test_venvman.sh
+#
+# Needs a python<VENVMAN_TEST_VERSION> on PATH (default 3.10). The install.sh
+# test clones this repo, so it tests the last commit, not uncommitted changes.
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEST_VERSION="${VENVMAN_TEST_VERSION:-3.10}"
+FAILURES=0
+
+
 #--------------------------------------------------
 # Helpers
 #--------------------------------------------------
-ensure_env_var_exists() {
-    if [[ ! -n $1 ]]; then
-        echo "$1 does not exist"
-        return 1
-    fi
-    echo $1
+pass() { echo "  ok: $*"; }
+fail() { echo "  FAIL: $*"; FAILURES=$((FAILURES + 1)); }
+check() {  # check <description> <command...>
+    local description="$1"
+    shift
+    if "$@"; then pass "$description"; else fail "$description"; fi
 }
 
 
-setup_venvman_test() {
-    export _VENVMAN_ROOT_DIR=$VENVMAN_ROOT_DIR
-
-    export VENVMAN_ROOT_DIR=$(pwd)/_test_here
-
-    mkdir -p $VENVMAN_ROOT_DIR
-    mkdir -p "${VENVMAN_ROOT_DIR}/builds"
-    mkdir -p "${VENVMAN_ROOT_DIR}/envs"
-
-    cp -r "${_VENVMAN_ROOT_DIR}/venvman" "${VENVMAN_ROOT_DIR}/"
-
-    if ! source $VENVMAN_ROOT_DIR/venvman/src/main.sh; then
-        if [ "$VENVMAN_ROOT_DIR" != "${HOME}/.venvman" ]; then
-            rm -rf $VENVMAN_ROOT_DIR
-        else
-            echo "ERROR: $VENVMAN_ROOT_DIR --- $_VENVMAN_ROOT_DIR"
-        fi
-        export VENVMAN_ROOT_DIR=$_VENVMAN_ROOT_DIR
-        return 1
-    fi
+setup() {
+    TEST_DIR="$(mktemp -d)"
+    export HOME="${TEST_DIR}/home"
+    export VENVMAN_ROOT_DIR="${TEST_DIR}/root"
+    mkdir -p "$HOME" "${VENVMAN_ROOT_DIR}/envs"
+    cp -R "$REPO_DIR" "${VENVMAN_ROOT_DIR}/venvman"
+    # shellcheck disable=SC1091
+    . "${VENVMAN_ROOT_DIR}/venvman/src/main.sh"
 }
 
 
-cleanup_venvman_test() {
-    if [ "$VENVMAN_ROOT_DIR" != "${HOME}/.venvman" ]; then
-        rm -rf $VENVMAN_ROOT_DIR
-    else
-        echo "ERROR: $VENVMAN_ROOT_DIR --- $_VENVMAN_ROOT_DIR"
-    fi
-    export VENVMAN_ROOT_DIR=$_VENVMAN_ROOT_DIR
+teardown() {
+    declare -F deactivate > /dev/null && deactivate
+    cd "$REPO_DIR" || exit 1
+    rm -rf "$TEST_DIR"
 }
 
 
-venv_is_activated() {
-    local TEST_VERSION=$1
-    local TEST_NAME=$2
-    _VIRTUAL_ENV="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_NAME}"
-    PATH_1=$(echo "$(echo "$PATH" | tr ':' ' ')" | awk "{print \$ 1}")
-    if [[ -n "$VIRTUAL_ENV" ]]; then
-        if [[ $VIRTUAL_ENV == $_VIRTUAL_ENV && $PATH_1 == "${_VIRTUAL_ENV}/bin" ]]; then
-            return 0
-        else
-            return 1
-        fi
-    else
-        return 1
-    fi
+venv_path() { echo "${VENVMAN_ENVS_DIR}/${TEST_VERSION}/$1"; }
+
+
+#--------------------------------------------------
+# Tests
+#--------------------------------------------------
+test_make() {
+    echo "make"
+    venvman make -n env -v "$TEST_VERSION" > /dev/null
+    check "creates the environment" [ -f "$(venv_path env)/bin/activate" ]
+
+    ! venvman make -n env -v "$TEST_VERSION" 2> /dev/null
+    check "refuses to overwrite an existing environment" [ "$?" -eq 0 ]
+
+    ! venvman make -n env2 2> /dev/null
+    check "requires --version" [ "$?" -eq 0 ]
+
+    ! venvman make -n ../escape -v "$TEST_VERSION" 2> /dev/null
+    check "rejects names containing '/'" [ ! -e "${VENVMAN_ENVS_DIR}/escape" ]
+
+    venvman make -n custom -v "$TEST_VERSION" -p "${TEST_DIR}/elsewhere" > /dev/null
+    check "--path creates <path>/<name>" [ -f "${TEST_DIR}/elsewhere/custom/bin/activate" ]
 }
 
 
-venv_is_valid() {
-    local TEST_VERSION=$1
-    local TEST_NAME=$2
-    local TEST_VENV_PATH=$3
+test_activate() {
+    echo "activate"
+    venvman make -n env -v "$TEST_VERSION" > /dev/null
 
-    if [[ ! -d $TEST_VENV_PATH ]]; then
-        return 1
-    fi
-
-    local PATH_TO_ACTIVATE=$(find $TEST_VENV_PATH -type f -name "activate")
-    if [[ ! -n $PATH_TO_ACTIVATE ]]; then
-        return 1
-    fi
-
-    source $PATH_TO_ACTIVATE
-    if ! $(venv_is_activated $TEST_VERSION $TEST_NAME); then
-        return 1
-    fi
-
+    venvman activate -n env -v "$TEST_VERSION"
+    check "activates by --name and --version" [ "${VIRTUAL_ENV-}" = "$(venv_path env)" ]
     deactivate
-    if [[ -n $VIRTUAL_ENV ]]; then
-        return 1
-    fi
-    return 0
-}
 
-
-create_venv_if_not_valid() {
-    local TEST_VERSION=$1
-    local TEST_NAME=$2
-    local TEST_VENV_PATH=$3
-    local PYTHON_EXEC="python${TEST_VERSION}"
-
-    if ! $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        if [[ -d $TEST_VENV_PATH ]];then
-            echo "ERROR: ${TEST_VENV_PATH} exists"
-            return 1
-        fi
-        $PYTHON_EXEC -m venv $TEST_VENV_PATH || return 1
-        if ! $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-              return 1
-        fi
-    fi
-    return 0
-}
-#--------------------------------------------------
-
-
-#--------------------------------------------------
-# Tests 
-#--------------------------------------------------
-test_install_venvman() {
-    echo
-    echo "----------------------------"
-    echo "Testing venvman install"
-    echo "----------------------------"
-
-    local LOCAL_PS1="$(whoami)@$(hostname)"
-    local USE_INSTALL_SH=false
-
-
-    if [[ $LOCAL_PS1 == "nicholas@lenovo" ]]; then
-        _VENVMAN_ROOT_DIR=${HOME}/.venvman
-        VENVMAN_ROOT_DIR="./_test_here"
-
-        if $USE_INSTALL_SH; then
-            echo "Running install.sh from nicholas@lenovo"
-            bash $HOME/.venvman/venvman/install.sh $TEST_VENVMAN_ROOT_DIR $TEST_VENVMAN_ENVS_DIR
-            source $TEST_VENVMAN_ROOT_DIR/venvman/src/venvman.sh
-            source $TEST_VENVMAN_ROOT_DIR/venvman/src/completion/completion.sh
-
-        elif ! $USE_INSTALL_SH; then
-
-            mkdir -p "${VENVMAN_ROOT_DIR}"
-
-            cp -r "${_VENVMAN_ROOT_DIR}/venvman" "${VENVMAN_ROOT_DIR}/"
-
-            if ! source $VENVMAN_ROOT_DIR/venvman/src/main.sh; then
-                if [ "$VENVMAN_ROOT_DIR" != "${HOME}/.venvman" ]; then
-                    rm -rf $VENVMAN_ROOT_DIR
-                else
-                    echo "ERROR: $VENVMAN_ROOT_DIR --- $_VENVMAN_ROOT_DIR"
-                fi
-                export VENVMAN_ROOT_DIR=$_VENVMAN_ROOT_DIR
-                return 1
-            fi
-        fi  
-
-        if ! venvman --help &> /dev/null; then
-            echo "venvman was not sourced"
-            rm -rf $TEST_VENVMAN_ROOT_DIR
-            return 1
-        fi
-
-        if [ "$VENVMAN_ROOT_DIR" != "${HOME}/.venvman" ]; then
-            rm -rf $VENVMAN_ROOT_DIR
-            VENVMAN_ROOT_DIR=$_VENVMAN_ROOT_DIR
-        else
-            echo "ERROR: ${VENVMAN_ROOT_DIR} --- ${_VENVMAN_ROOT_DIR}"
-        fi
-
-        echo
-        echo "Install success."
-
-    else
-        echo "not running on github workflow"
-    fi
-}
-
-
-test_venvman_make() {
-    echo
-    echo "----------------------------"
-    echo "Testing venvman make"
-    echo "----------------------------"
-    
-    setup_venvman_test 
-    
-    local TEST_VERSION=3.10
-    local TEST_NAME="test_env"
-    local CLEANUP=true
-
-    echo
-    echo "Creating virtual enviornment"
-    echo "python version: ${TEST_VERSION}"
-    echo "name: ${TEST_NAME}"
-    echo
-
-    yes | venvman make -n $TEST_NAME -v $TEST_VERSION
-
-    local TEST_VENV_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_NAME}"
-    
-    echo
-    echo "Validating virtual enviornment"
-    if ! $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman make: FAIL"
-        cleanup_venvman_test
-        return 1
-    fi
-    
-    if $CLEANUP; then
-        rm -rf $TEST_VENV_PATH
-        if $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-            echo "venvman make: FAIL. cleanup fail."
-            cleanup_venvman_test
-            return 1
-        fi
-    fi
-
-    cleanup_venvman_test
-
-    echo "venvmake make: SUCCESS"
-}
-
-
-test_venvman_activate(){
-    echo
-    echo "----------------------------"
-    echo "Testing venvman activate"
-    echo "----------------------------"
-
-    setup_venvman_test 
-
-    local TEST_VERSION=3.10
-    local TEST_NAME="test_env"
-    VENVMAN_ENVS_DIR=$(ensure_env_var_exists $VENVMAN_ENVS_DIR)
-    local TEST_VENV_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_NAME}"
-
-    if ! create_venv_if_not_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH; then
-        echo "venvman activate: FAIL. venv does not exist and could not be created."
-        echo "Attempted VENV_PATH: $TEST_VENV_PATH"
-        cleanup_venvman_test
-        return 1
-    fi
-
-    echo "Activating virtual environment"
-    echo "python version: ${TEST_VERSION}"
-    echo "name: ${TEST_NAME}"
-
-    venvman activate -v $TEST_VERSION -n $TEST_NAME
-
-    if ! venv_is_activated $TEST_VERSION $TEST_NAME; then
-        echo "venvman activate: FAILED. No venv was activated."
-        cleanup_venvman_test
-        return 1
-    fi
-
+    venvman activate -p "$(venv_path env)"
+    check "activates by --path" [ "${VIRTUAL_ENV-}" = "$(venv_path env)" ]
     deactivate
-    if [[ -n $VIRTUAL_ENV ]]; then
-        echo "venvman activate: FAIL. venv could not be deactivated."
-        cleanup_venvman_test
-        return 1
-    fi
-    
-    cleanup_venvman_test 
 
-    echo "venvmake activate: SUCCESS"
+    # A failed call must not leave state behind for the next one.
+    venvman activate -n env -v 2> /dev/null
+    venvman activate -p "$(venv_path env)"
+    check "a failed call does not break the next one" [ "${VIRTUAL_ENV-}" = "$(venv_path env)" ]
+    deactivate
+
+    check "leaves no variables behind" [ -z "${venv_name-}${py_version-}${venv_path-}${_NAME-}" ]
+
+    ! venvman activate -n missing -v "$TEST_VERSION" 2> /dev/null
+    check "fails for a missing environment" [ "$?" -eq 0 ]
 }
 
 
-test_venvman_clone() {
-    echo 
-    echo "----------------------------"
-    echo "Testing venvman clone"
-    echo "----------------------------"
-
-    setup_venvman_test    
-
-    local TEST_VERSION=3.10
-    local TEST_PARENT="test_env"
-    local TEST_CLONE_TO="test_env_clone"
-    local CLEANUP=true
-
-    local TEST_PARENT_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_PARENT}"
-    local TEST_CLONE_TO_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_CLONE_TO}"
-
-
-    if ! $(create_venv_if_not_valid $TEST_VERSION $TEST_PARENT $TEST_PARENT_PATH); then
-        echo "venvman clone: FAIL. TEST_PARENT venv does not exist"
-        echo "TEST_PARENT: $TEST_PARENT_PATH"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    venvman clone --version $TEST_VERSION --parent $TEST_PARENT --clone-to $TEST_CLONE_TO
-
-    if ! $(venv_is_valid $TEST_VERSION $TEST_CLONE_TO $TEST_CLONE_TO_PATH); then
-        echo "venvman clone: FAIL. TEST_CLONE_TO venv is not valid"
-        echo "TEST_CLONE_TO: $TEST_CLONE_TO_PATH"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local TEST_PARENT_SITE_PACKAGE_DIR=$(find $TEST_PARENT_PATH -type d -name "site-packages")
-    local CLONE_VENV_SITE_PACKAGE_DIR=$(find $TEST_CLONE_TO_PATH -type d -name "site-packages")
-
-    if [[ ! -d $TEST_PARENT_SITE_PACKAGE_DIR && ! -d $CLONE_VENV_SITE_PACKAGE_DIR ]]; then
-        echo "venvman clone: FAIL. Could not find site package dirs."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local TEST_PARENT_PACKAGES=$(ls $TEST_PARENT_SITE_PACKAGE_DIR)
-    local CLONE_PACKAGES=$(ls $CLONE_VENV_SITE_PACKAGE_DIR)
-
-    local DIFF=$(diff <(echo "$TEST_PARENT_PACKAGES" | sort) <(echo "$CLONE_PACKAGES" | sort))
-    if [[ -n $DIFF ]]; then
-        echo "venvman clone: FAIL. site-packages differ."
-        echo "SITE_PACKAGES: $TEST_PARENT_PACKAGES"
-        echo "CLONE_SITE_PACKAGES: $CLONE_PACKAGES"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    if $CLEANUP; then
-        rm -rf $TEST_PARENT_PATH
-        rm -rf $TEST_CLONE_TO_PATH
-        if $(venv_is_valid $TEST_VERSION $TEST_CLONE_TO $TEST_CLONE_TO_PATH); then
-            echo "venvman clone: FAIL. Cleanup fail"
-            cleanup_venvman_test 
-            return 1
-        fi
-
-        if $(venv_is_valid $TEST_VERSION $TEST_PARENT $TEST_PARENT_PATH); then
-            echo "venvman clone: FAIL. Cleanup fail"
-            cleanup_venvman_test 
-            return 1
-        fi
-    fi
-    
-    cleanup_venvman_test
-
-    echo "venvmake clone: SUCCESS"
-}
-
-
-test_venvman_list() {
-    echo
-    echo "----------------------------"
-    echo "Testing venvman list"
-    echo "----------------------------"
-    echo
-
-    setup_venvman_test 
-
-    local TEST_VERSION_1=3.10
-    local VENVS_PATH_1="${VENVMAN_ENVS_DIR}/${TEST_VERSION_1}"
-    local TEST_VERSION_2=3.11
-    local VENVS_PATH_2="${VENVMAN_ENVS_DIR}/${TEST_VERSION_2}"
-
-    mkdir -p "$VENVS_PATH_1"
-    mkdir -p "$VENVS_PATH_1/env1"
-
-    mkdir -p "$VENVS_PATH_2"
-    mkdir -p "$VENVS_PATH_2/env1"
-    mkdir -p "$VENVS_PATH_2/env2"
-
-    if [[ ! -d $VENVS_PATH_1 && ! -d $VENVS_PATH_2 ]]; then
-        echo "venvman list: FAIL. $VENVS_PATH_1 and/or $VENVS_PATH_2 does not exist."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local OUTPUT_ALL=$(venvman list)
-
-    local EXPECTED_ALL_LINES=(
-        "--------------------------------------------------"
-        "Available Virtual Enviornments for ..."
-        "--------------------------------------------------"
-        ""
-        "Python ${TEST_VERSION_1}:"
-        "$(ls $VENVS_PATH_1)"
-        ""
-        "Python ${TEST_VERSION_2}:"
-        "$(ls $VENVS_PATH_2)"
-        ""
-        "--------------------------------------------------"
-        "Local Versions of Python Found"
-        "--------------------------------------------------"
-        ""
-    )
-
-    for VER in $(eval "${VENVMAN_UTILS_DIR}/list_local_python_versions"); do
-        bin=$(which "python${VER}")
-        if [ -n "$bin" ]; then
-            EXPECTED_ALL_LINES+=("$bin")
-        fi
-    done
-
-    local EXPECTED_ALL=$(printf "%s\n" "${EXPECTED_ALL_LINES[@]}")
-
-    local DIFF_ALL=$(diff <(echo "$EXPECTED_ALL") <(echo "$OUTPUT_ALL"))
-
-    if [[ -n $DIFF_ALL ]]; then
-        echo "venvman list: FAIL."
-        echo
-        echo "----------"
-        echo "DIFF_ALL:"
-        echo "----------"
-        echo "$DIFF_ALL"
-        echo
-        echo "----------"
-        echo "output all:"
-        echo "----------"
-        echo "$OUTPUT_ALL"
-        echo
-        echo "----------"
-        echo "expected all:"
-        echo "----------"
-        echo "$EXPECTED_ALL"
-        echo
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    cleanup_venvman_test
-
-    echo "venvman list: SUCCESS"
-}
-
-
-test_venvman_delete() {
-    echo
-    echo "----------------------------"
-    echo "Testing venvman delete"
-    echo "----------------------------"
-
-    setup_venvman_test 
-
-    local TEST_VERSION=3.10
-    local TEST_NAME="test_env"
-    local TEST_VENV_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_NAME}"
-
-    if ! $(create_venv_if_not_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman delete FAIL: could not make the venv to delete"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    if ! $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman delete: Fail. No venv exists with given name and version."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    yes | venvman delete -n $TEST_NAME -v $TEST_VERSION
-
-    if $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman delete: Fail. venv still exists."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    cleanup_venvman_test
-
-    echo "venvman delete: SUCCESS."
-    return 0
-}
-
-
-test_venvman_site_packages() {
-    echo
-    echo "----------------------------"
-    echo "Testing venvman site-packages"
-    echo "----------------------------"
-
-    setup_venvman_test 
-
-    local TEST_VERSION="3.10"
-    local TEST_NAME="test_env"
-    local TEST_PACKAGE="numpy"
-
-    local TEST_VENV_PATH="${VENVMAN_ENVS_DIR}/${TEST_VERSION}/${TEST_NAME}"
-
-    if ! $(create_venv_if_not_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman delete FAIL: could not make the venv to delete"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local SITE_PACKAGE_DIR=$(find $TEST_VENV_PATH -type d -name "site-packages")
-
-    if [[ ! -d $SITE_PACKAGE_DIR ]]; then
-        echo "venvman site-packages: FAIL. couldnt find site-packages dir"
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local MY_PWD=$(pwd)
-
-    if ! $(venv_is_valid $TEST_VERSION $TEST_NAME $TEST_VENV_PATH); then
-        echo "venvman site-packages: FAIL. No venv exists with given name and version."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    local PATH_TO_ACTIVATE=$(find $TEST_VENV_PATH -type f -name "activate")
-    if [[ ! -n $PATH_TO_ACTIVATE ]]; then
-        echo "Fail. activate script could not be found."
-        cleanup_venvman_test 
-        return 1
-    fi
-
-    source $PATH_TO_ACTIVATE
-    if ! $(venv_is_activated $TEST_VERSION $TEST_NAME); then
-        echo "Fail. The venv is not activated"
-        cleanup_venvman_test 
-        return 1
-    fi
+test_site_packages() {
+    echo "site-packages"
+    venvman make -n env -v "$TEST_VERSION" > /dev/null
+    venvman activate -n env -v "$TEST_VERSION"
+    local expected
+    expected="$(venv_path env)/lib/python${TEST_VERSION}/site-packages"
 
     venvman site-packages
-    if [[ ! $(pwd) == $SITE_PACKAGE_DIR ]]; then
-        echo "venvman site-packages does not work"
-        echo "PWD: $(pwd)"
-        echo "SITE-PACKAGES: ${SITE_PACKAGE_DIR}"
-        cleanup_venvman_test 
-        return 1
-    fi
+    check "cds into site-packages" [ "$PWD" = "$expected" ]
 
-    cd $MY_PWD
-
-    pip install $TEST_PACKAGE
-
-    venvman site-packages --package $TEST_PACKAGE
-    if [[ ! $(pwd) == "${SITE_PACKAGE_DIR}/${TEST_PACKAGE}" ]]; then
-        echo "PWD: $(pwd)"
-        echo "SITE-PACKAGES: ${SITE_PACKAGE_DIR}/${TEST_PACKAGE}"
-        cleanup_venvman_test 
-        return 1
-    fi
-        
-    cd $MY_PWD
-
-    cleanup_venvman_test
-    echo "venvman site-packages: SUCCESS"
+    cd "$REPO_DIR" || return 1
+    venvman site-packages --package pip
+    check "cds into a package" [ "$PWD" = "${expected}/pip" ]
+    deactivate
 }
+
+
+test_clone() {
+    echo "clone"
+    venvman make -n parent -v "$TEST_VERSION" > /dev/null
+    local parent clone
+    parent="$(venv_path parent)"
+    clone="$(venv_path child)"
+    mkdir "${parent}/lib/python${TEST_VERSION}/site-packages/fakepkg"
+    printf '#!%s/bin/python\nimport sys; print(sys.prefix)\n' "$parent" > "${parent}/bin/mytool"
+    chmod +x "${parent}/bin/mytool"
+
+    venvman clone -v "$TEST_VERSION" -p parent -to child > /dev/null
+    check "copies site-packages" [ -d "${clone}/lib/python${TEST_VERSION}/site-packages/fakepkg" ]
+    check "copies console scripts pointing at the clone" \
+        [ "$("${clone}/bin/mytool")" = "$clone" ]
+
+    ! venvman clone -v "$TEST_VERSION" -p missing -to other 2> /dev/null
+    check "fails for a missing parent" [ ! -e "$(venv_path other)" ]
+}
+
+
+test_list() {
+    echo "list"
+    venvman make -n env_a -v "$TEST_VERSION" > /dev/null
+    venvman make -n env_b -v "$TEST_VERSION" > /dev/null
+    local output
+    output="$(venvman list)"
+
+    check "shows the version" grep -q "^Python ${TEST_VERSION}:$" <<< "$output"
+    check "shows each environment" grep -q "^  env_b$" <<< "$output"
+    check "shows the local python" grep -q "^${TEST_VERSION} .*python${TEST_VERSION}$" <<< "$output"
+}
+
+
+test_delete() {
+    echo "delete"
+    venvman make -n env -v "$TEST_VERSION" > /dev/null
+    venvman make -n keep -v "$TEST_VERSION" > /dev/null
+
+    yes | venvman delete 2> /dev/null
+    yes | venvman delete -v "$TEST_VERSION" 2> /dev/null
+    check "refuses to run without --name and --version" [ -d "$(venv_path keep)" ]
+
+    echo n | venvman delete -n env -v "$TEST_VERSION" > /dev/null 2>&1
+    check "does nothing when not confirmed" [ -d "$(venv_path env)" ]
+
+    echo y | venvman delete -n env -v "$TEST_VERSION" > /dev/null 2>&1
+    check "deletes when confirmed" [ ! -e "$(venv_path env)" ]
+    check "keeps the other environments" [ -d "$(venv_path keep)" ]
+}
+
+
+test_help() {
+    echo "help"
+    local cmd
+    check "venvman --help lists delete" grep -q "delete" <<< "$(venvman --help)"
+    for cmd in make clone activate list delete site-packages update; do
+        check "venvman ${cmd} --help" venvman "$cmd" --help > /dev/null
+    done
+    ! venvman bogus 2> /dev/null
+    check "unknown commands fail" [ "$?" -eq 0 ]
+}
+
+
+test_completion() {
+    echo "completion"
+    venvman make -n env -v "$TEST_VERSION" > /dev/null
+    COMP_WORDS=(venvman act)
+    COMP_CWORD=1
+    _venvman_shell_completion
+    check "completes commands" [ "${COMPREPLY[*]}" = "activate" ]
+
+    COMP_WORDS=(venvman activate -v "$TEST_VERSION" --name "")
+    COMP_CWORD=5
+    _venvman_shell_completion
+    check "completes environment names" [ "${COMPREPLY[*]}" = "env" ]
+
+    COMP_WORDS=(venvman activate -v "$TEST_VERSION" "")
+    COMP_CWORD=4
+    _venvman_shell_completion
+    check "does not re-offer a used option" [ "${COMPREPLY[*]}" = "--name --path" ]
+}
+
+
+test_install() {
+    echo "install.sh"
+    local prefix="${TEST_DIR}/custom prefix"
+    SHELL=/bin/bash bash "${REPO_DIR}/install.sh" --prefix "$prefix" --repo "$REPO_DIR" > /dev/null 2>&1
+    check "clones into the prefix" [ -f "${prefix}/venvman/src/main.sh" ]
+    check "adds the prefix to the profile" grep -qF "VENVMAN_ROOT_DIR=\"${prefix}\"" "${HOME}/.bashrc"
+
+    local output
+    # shellcheck disable=SC2016  # $HOME expands in the child shell
+    output="$(env -i HOME="$HOME" PATH="$PATH" bash -c '. "$HOME/.bashrc"; venvman --help')"
+    check "the installed venvman runs from the prefix" grep -q "Commands:" <<< "$output"
+
+    ! SHELL=/bin/bash bash "${REPO_DIR}/install.sh" --prefix "$prefix" --repo "$REPO_DIR" > /dev/null 2>&1
+    check "refuses to install over an existing install" [ "$?" -eq 0 ]
+}
+
+
 #--------------------------------------------------
+for test in test_make test_activate test_site_packages test_clone test_list \
+    test_delete test_help test_completion test_install; do
+    setup
+    "$test"
+    teardown
+done
 
-
-test() {
-    set -e
-    
-    if [[ -n $ZSH_VERSION ]]; then
-        autoload -Uz compinit
-        compinit
-    fi
-
-    # Ensure cleanup happens if any command fails
-    trap '"Test failed"; return 1' ERR
-
-    test_install_venvman
-    test_venvman_make
-    test_venvman_activate
-    test_venvman_site_packages
-    test_venvman_clone
-    test_venvman_list
-    test_venvman_delete
-
-    # Disable trap on success
-    trap - ERR
-
-    echo
-    echo "----------------------------"
-    echo "All tests passed!"
-    echo "----------------------------"
-}
-
-
-test
+echo
+if [ "$FAILURES" -eq 0 ]; then
+    echo "All tests passed."
+else
+    echo "${FAILURES} check(s) failed."
+    exit 1
+fi

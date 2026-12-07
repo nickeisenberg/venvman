@@ -1,11 +1,10 @@
-if [ -z "$VENVMAN_ROOT_DIR" ]; then
-    VENVMAN_ROOT_DIR="${HOME}/.venvman"
-fi
+# Entry point: source this file from your shell's rc file (bash or zsh).
 
-if [ ! -d $VENVMAN_ROOT_DIR ]; then
-    mkdir -p $VENVMAN_ROOT_DIR
-fi
+export VENVMAN_ROOT_DIR="${VENVMAN_ROOT_DIR:-${HOME}/.venvman}"
 
+# shellcheck disable=SC1091
 . "${VENVMAN_ROOT_DIR}/venvman/src/variables.sh"
-. "${VENVMAN_ROOT_DIR}/venvman/src/venvman/venvman.sh"
-. "${VENVMAN_ROOT_DIR}/venvman/src/completion/completion.sh"
+# shellcheck disable=SC1091
+. "${VENVMAN_SRC_DIR}/venvman.sh"
+# shellcheck disable=SC1091
+. "${VENVMAN_SRC_DIR}/completion/completion.sh"
